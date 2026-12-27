@@ -53,9 +53,27 @@ mainStroke.Transparency = 0.4
 mainStroke.Parent       = Main
 
 local uiScale = Instance.new("UIScale")
-uiScale.Scale  = 0.85
 uiScale.Parent = Main
-TweenService:Create(uiScale, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Scale = 1}):Play()
+
+local BASE_W, BASE_H = 300, 540  -- الحجم الأصلي للتصميم
+
+local function updateUIScale()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    -- يصغّر تلقائيًا ليلائم أي شاشة (مع هامش 20 بكسل من كل جهة)
+    local s = math.clamp(
+        math.min((vp.X - 20) / BASE_W, (vp.Y - 20) / BASE_H),
+        0.55,  -- أصغر حجم مسموح (لا تصغّر أكثر من ذلك حتى لا يصبح النص غير مقروء)
+        1      -- أكبر حجم مسموح (لا تكبّر أبدًا)
+    )
+    uiScale.Scale = s
+end
+
+updateUIScale()
+if workspace.CurrentCamera then
+    workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateUIScale)
+end
 
 -- Drag
 local HeaderContainer = Instance.new("Frame")
@@ -79,13 +97,12 @@ do
             end)
         end
     end)
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-            local delta = input.Position - dragStart
-            Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-        end
-    end)
-end
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = (input.Position - dragStart) / uiScale.Scale
+        Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
 
 -- Header
 local Header = Instance.new("TextLabel")
