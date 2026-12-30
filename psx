@@ -9,7 +9,8 @@
 -- =========================================================================
 
 local UILibrary = (function()
-	local url = "https://raw.githubusercontent.com/mun230m-beep/UILibrary/refs/heads/main/WorkBuddyUILibrary"
+	-- cache-busting query forces executors to fetch the newest library, not a cached copy
+	local url = "https://raw.githubusercontent.com/mun230m-beep/UILibrary/refs/heads/main/WorkBuddyUILibrary?murshd=v3"
 	local okGet, src = pcall(function()
 		if type(game.HttpGet) == "function" then
 			return game:HttpGet(url)
@@ -812,6 +813,43 @@ end
 -- load the world and simply wait until the game reports world + map + live char.
 local worldSwitchBusy = false
 local worldSwitchAt = 0
+
+local function mapReady()
+	local map = workspace:FindFirstChild("__MAP")
+	if not map then
+		return false
+	end
+	if map:FindFirstChild("PlayerSpawns") then
+		return true
+	end
+	local inter = map:FindFirstChild("Interactive")
+	if inter and #inter:GetChildren() > 0 then
+		return true
+	end
+	return #map:GetChildren() > 0
+end
+
+local function worldLoaded(world)
+	if _L.Variables and _L.Variables.LoadingWorld then
+		return false
+	end
+	return curWorld() == world and mapReady()
+end
+
+local function waitCharacterAlive(timeout)
+	timeout = timeout or 10
+	local t0 = os.clock()
+	while os.clock() - t0 < timeout do
+		local ch = lp.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		if hum and hrp and hum.Health > 0 then
+			return true
+		end
+		task.wait(0.1)
+	end
+	return false
+end
 
 local function switchWorld(world)
 	if not world or world == "" then
@@ -4803,12 +4841,22 @@ local function startEggWorker()
 			elseif eventBusy() then
 				setEggsStatus("waiting - event priority")
 				task.wait(0.25)
-			elseif farmCombo.gate() then
-				task.wait(0.1)
 			else
 				local eggId, eggSource = S.pickEgg()
 				if not eggId then
-					setEggsStatus("auto hatch: select an egg first (Eggs tab)")
+					local opts = eggListFor(S.eggWorld == "All" and "Spawn" or S.eggWorld)
+					if #opts == 0 then
+						opts = eggListFor(curWorld())
+					end
+					if #opts > 0 then
+						S.eggName = opts[1]
+						if eggDD then
+							eggDD.set(opts[1], true)
+						end
+						setEggsStatus("auto hatch: auto picked " .. tostring(opts[1]))
+					else
+						setEggsStatus("auto hatch: waiting for egg data")
+					end
 					task.wait(0.4)
 				else
 					local fast = (eggSource == "event" and S.eventEggSpeed == "Fast") or S.eggSpeed == "Fast"
@@ -4838,6 +4886,19 @@ toggle(eggsPage, "Auto Hatch", function(v)
 			end
 		end)
 		return
+	end
+	-- Auto Hatch must start hatching immediately even if no egg was picked yet
+	if type(S.eggName) ~= "string" or S.eggName == "" or not eggData(S.eggName) then
+		local opts = eggListFor(S.eggWorld == "All" and "Spawn" or S.eggWorld)
+		if #opts == 0 then
+			opts = eggListFor(curWorld())
+		end
+		if #opts > 0 then
+			S.eggName = opts[1]
+			if eggDD then
+				eggDD.set(opts[1], true)
+			end
+		end
 	end
 	local nm = S.eggName or "(empty)"
 	setEggsStatus("auto hatch: ON (" .. tostring(nm) .. ")")
