@@ -4307,6 +4307,18 @@ local farmCombo = { state = "send", nextSendAt = 0, logAt = 0 }
 local farmMoving = false
 local M = {}
 
+-- Event tab is an opt-in add-on with top priority over all base modules.
+-- GH (Gingerbread Chest) beats CC (Candy Canes); both pause base work while active.
+local function eventBusy()
+	if GH and GH.priority and GH.priority() then
+		return true
+	end
+	if CC and CC.priority and CC.priority() then
+		return true
+	end
+	return false
+end
+
 -- ===== generic helpers =====
 local function WC()
 	return _L.WorldCmds
@@ -4386,222 +4398,76 @@ end
 
 -- ===== world switching: run the game's own loader with the Network table
 -- temporarily routed to our raw remote layer (no setupvalue, no upvalue write) =====
+-- ===== world switching (natural: let the game's own loader do the work) =====
+-- Never hide the loading GUI, never reset LoadingWorld/Teleporting, never patch
+-- the game's Network table or upvalues. Ask the game's own WorldCmds.Load to
+-- load the world and simply wait until the game reports world + map + live char.
 local worldSwitchBusy = false
-
-local function hideLoadingGuiOnly()
-	pcall(function()
-		local g = _L.GUI and _L.GUI.Loading and _L.GUI.Loading.Gui
-		if g and g.Enabled then
-			g.Enabled = false
-		end
-	end)
-end
-
-local function resetLoadingFlags()
-	pcall(function()
-		_L.Variables.LoadingWorld = false
-		_L.Variables.Teleporting = false
-	end)
-end
-
-local function mapReady()
-	local map = workspace:FindFirstChild("__MAP")
-	if not map then
-		return false
-	end
-	if map:FindFirstChild("PlayerSpawns") then
-		return true
-	end
-	local inter = map:FindFirstChild("Interactive")
-	if inter and #inter:GetChildren() > 0 then
-		return true
-	end
-	return #map:GetChildren() > 0
-end
-
-local function worldLoaded(world)
-	if _L.Variables and _L.Variables.LoadingWorld then
-		return false
-	end
-	return curWorld() == world and mapReady()
-end
-
-local function waitCharacterAlive(timeout)
-	timeout = timeout or 10
-	local t0 = os.clock()
-	while os.clock() - t0 < timeout do
-		local ch = lp.Character
-		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-		if hum and hrp and hum.Health > 0 then
-			return true
-		end
-		task.wait(0.1)
-	end
-	return false
-end
-
-local function findNetTable(fn)
-	local found = nil
-	local function check(u)
-		if not found and type(u) == "table" and type(rawget(u, "Invoke")) == "function" then
-			found = u
-		end
-	end
-	if type(getupvalues) == "function" then
-		local ok, list = pcall(getupvalues, fn)
-		if ok and type(list) == "table" then
-			for _, u in pairs(list) do
-				check(u)
-			end
-		end
-	end
-	if not found and type(debug) == "table" and type(debug.getupvalue) == "function" then
-		for i = 1, 24 do
-			local ok, nm, u = pcall(debug.getupvalue, fn, i)
-			if not ok or nm == nil then
-				break
-			end
-			check(u)
-		end
-	end
-	return found
-end
-
-local function loadWorldWithGame(world, timeout)
-	timeout = timeout or 75
-	local wc = WC()
-	local loadFn = wc and wc.Load
-	if type(loadFn) ~= "function" then
-		resetLoadingFlags()
-		return false, "game world loader not found"
-	end
-	local netTbl = findNetTable(loadFn)
-	local hooked = false
-	local origInvoke, origFire
-	if netTbl then
-		origInvoke, origFire = netTbl.Invoke, netTbl.Fire
-		hooked = pcall(function()
-			netTbl.Invoke = function(name, ...)
-				return netInvoke(name, ...)
-			end
-			netTbl.Fire = function(name, ...)
-				return netFire(name, ...)
-			end
-		end)
-		if not hooked then
-			pcall(function()
-				netTbl.Invoke, netTbl.Fire = origInvoke, origFire
-			end)
-		end
-	end
-	if not hooked then
-		-- last fallback: raw request, the game's client script reacts to it
-		local okReq, ret = pcall(netInvoke, "Request World", world)
-		if not okReq or ret == false then
-			resetLoadingFlags()
-			return false, "request failed: " .. tostring(ret)
-		end
-		local t0 = os.clock()
-		while os.clock() - t0 < timeout do
-			hideLoadingGuiOnly()
-			if worldLoaded(world) then
-				return true
-			end
-			task.wait(0.15)
-		end
-		resetLoadingFlags()
-		return false, "world load timed out"
-	end
-	local done, okLoad, resLoad = false, false, nil
-	task.spawn(function()
-		local ok, r = xpcall(function()
-			return loadFn(world, nil, nil, nil)
-		end, function(e)
-			return tostring(e)
-		end)
-		done, okLoad, resLoad = true, ok, r
-	end)
-	local t0 = os.clock()
-	while not done and os.clock() - t0 < timeout do
-		hideLoadingGuiOnly()
-		task.wait(0.12)
-	end
-	pcall(function()
-		netTbl.Invoke = origInvoke
-		netTbl.Fire = origFire
-	end)
-	hideLoadingGuiOnly()
-	if not done then
-		resetLoadingFlags()
-		return false, "world load timed out"
-	end
-	if not okLoad then
-		resetLoadingFlags()
-		return false, "world loader error: " .. tostring(resLoad)
-	end
-	if resLoad == false then
-		resetLoadingFlags()
-		return false, "world request rejected"
-	end
-	if not worldLoaded(world) then
-		local t1 = os.clock()
-		while os.clock() - t1 < 6 do
-			hideLoadingGuiOnly()
-			if worldLoaded(world) then
-				break
-			end
-			task.wait(0.15)
-		end
-	end
-	if not worldLoaded(world) then
-		resetLoadingFlags()
-		return false, "world did not load (" .. tostring(curWorld()) .. ", map=" .. tostring(mapReady()) .. ")"
-	end
-	if not waitCharacterAlive(15) then
-		return false, "character not alive after world load"
-	end
-	resetLoadingFlags()
-	return true
-end
+local worldSwitchAt = 0
 
 local function switchWorld(world)
 	if not world or world == "" then
 		return false, "no world"
 	end
+	if worldLoaded(world) then
+		return true
+	end
+	local tWait = os.clock()
+	while worldSwitchBusy and os.clock() - tWait < 90 do
+		task.wait(0.2)
+		if worldLoaded(world) then
+			return true
+		end
+	end
 	if worldSwitchBusy then
-		local t0 = os.clock()
-		while worldSwitchBusy and os.clock() - t0 < 90 do
-			hideLoadingGuiOnly()
-			task.wait(0.15)
-		end
-		if worldSwitchBusy then
-			return false, "another world switch is still running"
-		end
+		return false, "another world switch is still running"
 	end
 	worldSwitchBusy = true
 	local t0 = os.clock()
-	while _L.Variables and _L.Variables.LoadingWorld and os.clock() - t0 < 25 do
-		hideLoadingGuiOnly()
-		task.wait(0.15)
-	end
-	if _L.Variables and _L.Variables.LoadingWorld then
-		resetLoadingFlags()
+	-- let a game-initiated load settle first instead of stacking requests
+	while _L.Variables and _L.Variables.LoadingWorld and os.clock() - t0 < 30 do
+		task.wait(0.2)
+		if worldLoaded(world) then
+			worldSwitchBusy = false
+			return true
+		end
 	end
 	if worldLoaded(world) then
 		worldSwitchBusy = false
 		return true
 	end
-	local ok, err = loadWorldWithGame(world, 75)
+	-- avoid stacking load requests from parallel loops
+	if os.clock() - worldSwitchAt < 1.5 then
+		task.wait(1.5 - (os.clock() - worldSwitchAt))
+	end
+	worldSwitchAt = os.clock()
+	local loadFn = WC() and WC().Load
+	if type(loadFn) == "function" then
+		task.spawn(function()
+			pcall(function()
+				loadFn(world, nil, nil, nil)
+			end)
+		end)
+	else
+		pcall(netInvoke, "Request World", world)
+	end
+	local t1 = os.clock()
+	local ok = false
+	while os.clock() - t1 < 70 do
+		if worldLoaded(world) and waitCharacterAlive(3) then
+			ok = true
+			break
+		end
+		task.wait(0.25)
+	end
 	worldSwitchBusy = false
+	worldSwitchAt = os.clock()
 	if ok then
-		hideLoadingGuiOnly()
 		log("world switch -> " .. tostring(world) .. " ok (" .. string.format("%.1fs", os.clock() - t0) .. ")")
 		return true
 	end
-	resetLoadingFlags()
-	log("world switch -> " .. tostring(world) .. " FAILED: " .. tostring(err))
-	return false, err
+	log("world switch -> " .. tostring(world) .. " timed out (current=" .. tostring(curWorld()) .. ", loading=" .. tostring(_L.Variables and _L.Variables.LoadingWorld) .. ")")
+	return false, "world load timed out"
 end
 
 -- ===== pet engine (new): poll ticker, no getgc pet table =====
@@ -5703,14 +5569,9 @@ local function farmLoopStep()
 		setMainStatus("no equipped pets found yet")
 		return
 	end
-	if GH and GH.priority and GH.priority() then
+	if eventBusy() then
 		farmMoving = false
-		setMainStatus("waiting - gingerbread chest first")
-		return
-	end
-	if CC and CC.priority and CC.priority() then
-		farmMoving = false
-		setMainStatus("waiting - candy canes first")
+		setMainStatus("waiting - event priority (gingerbread / candy canes)")
 		return
 	end
 	local comboEgg = farmCombo.egg()
@@ -5985,7 +5846,7 @@ toggle(mainPage, "Auto Best Area", function(v)
 		return
 	end
 	loop("bestArea", 3, function()
-		if flags.rankBusy or flags.hatchCraftBusy then
+		if flags.rankBusy or flags.hatchCraftBusy or eventBusy() then
 			return
 		end
 		local w = S.world or curWorld()
@@ -6032,7 +5893,7 @@ toggle(mainPage, "Auto Unlock Next Area", function(v)
 		return
 	end
 	loop("unlock", 0.6, function()
-		if flags.rankBusy or flags.hatchCraftBusy then
+		if flags.rankBusy or flags.hatchCraftBusy or eventBusy() then
 			return
 		end
 		local w = S.world or curWorld()
@@ -6552,7 +6413,7 @@ do
 		end
 		setMainStatus("auto rank rewards: ON - checking cooldown...")
 		loop("autoRankRewards", 2, function()
-			if not flags.autoRankRewards or flags.rankBusy or flags.hatchCraftBusy then
+			if not flags.autoRankRewards or flags.rankBusy or flags.hatchCraftBusy or eventBusy() then
 				return
 			end
 			if os.clock() < RK.nextCheckAt then
@@ -6987,7 +6848,7 @@ do
 	end
 
 	local function step()
-		if not flags.hatchCraft or flags.rankBusy then
+		if not flags.hatchCraft or flags.rankBusy or eventBusy() then
 			return
 		end
 		if HC.phase == "wait" then
@@ -7403,6 +7264,9 @@ toggle(petsPage, "Auto Enhance", function(v)
 		return
 	end
 	loop("autoEnhance", 0.5, function()
+		if eventBusy() then
+			return
+		end
 		local done, msg = enhanceOnce()
 		if done then
 			setPetsStatus(msg)
@@ -7754,7 +7618,7 @@ function allUids()
 end
 
 local function chestStep()
-	if flags.rankBusy or flags.hatchCraftBusy then
+	if flags.rankBusy or flags.hatchCraftBusy or eventBusy() then
 		return
 	end
 	local target = S.chestTarget
@@ -8282,54 +8146,14 @@ eggWorldOf = function(name)
 	return nil
 end
 
+-- Eggs tab owns its own egg only; the Event tab never leaks into base hatching.
 S.pickEgg = function()
-	local function usable(name, source)
-		if type(name) ~= "string" or name == "" or not eggData(name) then
-			return false
+	local nm = S.eggName
+	if type(nm) == "string" and nm ~= "" then
+		local d = eggData(nm)
+		if d and not (d.disabled == true or d.hidden == true or d.hatchable == false) then
+			return nm, "eggs"
 		end
-		if source == "event" then
-			local d = eggData(name)
-			if d and (d.disabled == true or d.hidden == true or d.hatchable == false) then
-				return false
-			end
-		end
-		return true
-	end
-	local function home(name, source)
-		local w = eggWorldOf(name)
-		if w == nil and source == "event" then
-			w = S.eventWorld
-		end
-		return w
-	end
-	local src = S.eggPickSource
-	if src == "event" then
-		if usable(S.eventEggName, "event") then
-			return S.eventEggName, "event"
-		end
-		if usable(S.eggName, "eggs") then
-			return S.eggName, "eggs"
-		end
-		return nil, "event"
-	end
-	if src == "eggs" then
-		if usable(S.eggName, "eggs") then
-			return S.eggName, "eggs"
-		end
-		if usable(S.eventEggName, "event") then
-			return S.eventEggName, "event"
-		end
-		return nil, "eggs"
-	end
-	local w = curWorld()
-	if usable(S.eventEggName, "event") and home(S.eventEggName, "event") == w then
-		return S.eventEggName, "event"
-	end
-	if usable(S.eggName, "eggs") then
-		return S.eggName, "eggs"
-	end
-	if usable(S.eventEggName, "event") then
-		return S.eventEggName, "event"
 	end
 	return nil, "eggs"
 end
@@ -8571,12 +8395,15 @@ local function startEggWorker()
 		while flags.autoEgg and eggLoopGen == myGen do
 			if flags.rankBusy or flags.hatchCraftBusy then
 				task.wait(0.2)
+			elseif eventBusy() then
+				setEggsStatus("waiting - event priority")
+				task.wait(0.25)
 			elseif farmCombo.gate() then
 				task.wait(0.1)
 			else
 				local eggId, eggSource = S.pickEgg()
 				if not eggId then
-					setEggsStatus("auto hatch: select an egg first (Eggs tab or Event tab)")
+					setEggsStatus("auto hatch: select an egg first (Eggs tab)")
 					task.wait(0.4)
 				else
 					local fast = (eggSource == "event" and S.eventEggSpeed == "Fast") or S.eggSpeed == "Fast"
@@ -8757,7 +8584,6 @@ eventEggDD = dropdown(eventPage, "Select Event Egg", function()
 	return eventEggList(S.eventWorld)
 end, function(name)
 	S.eventEggName = name
-	S.eggPickSource = "event"
 	setEventStatus("selected: " .. tostring(name))
 end, S.eventEggName or "(empty)")
 
@@ -8772,6 +8598,9 @@ local function startEventEggWorker()
 		while flags.eventAutoEgg and eventLoopGen == myGen do
 			if flags.rankBusy or flags.hatchCraftBusy then
 				task.wait(0.2)
+			elseif eventBusy() then
+				setEventStatus("waiting - event priority")
+				task.wait(0.25)
 			elseif not S.eventEggName then
 				setEventStatus("auto hatch: select an event egg first")
 				task.wait(0.4)
@@ -8988,7 +8817,7 @@ function CC.step(quiet)
 	end
 end
 
-GH = { on = false, force = false, folder = nil, lastAssign = 0, tpPos = nil, hintWorld = nil, hintAt = 0, hintArriveAt = nil, hintReturn = nil, watched = false, last = "" }
+GH = { on = false, force = false, folder = nil, lastAssign = 0, tpPos = nil, hintWorld = nil, hintArea = nil, hintAt = 0, hintArriveAt = nil, hintCoinsAt = nil, hintReturn = nil, watched = false, chased = false, last = "" }
 function GH.msg(t)
 	GH.last = tostring(t)
 	if GH.lbl then
@@ -9031,10 +8860,71 @@ function GH.priority()
 	if not GH.active() then
 		return false
 	end
-	if GH.hintWorld and os.clock() - (GH.hintAt or 0) < 30 then
+	if GH.find() ~= nil then
 		return true
 	end
-	return GH.find() ~= nil
+	if GH.chased and GH.hintWorld and os.clock() - (GH.hintAt or 0) < 30 then
+		return true
+	end
+	return false
+end
+function GH.clearHint(goBack)
+	local back = GH.hintReturn
+	local here = curWorld()
+	GH.hintWorld = nil
+	GH.hintArea = nil
+	GH.hintArriveAt = nil
+	GH.hintCoinsAt = nil
+	GH.hintReturn = nil
+	GH.chased = false
+	if goBack then
+		GH.msg("no chest in " .. tostring(here) .. (back and (" - returning to " .. tostring(back)) or " - resuming normal tasks"))
+		if back and here ~= back then
+			task.spawn(function()
+				switchWorld(back)
+			end)
+		end
+	end
+end
+-- Exact announcement format: "A Gingerbread Chest has spawned in <Area> (<World> World)!"
+function GH.parseAnnouncement(all)
+	local text = tostring(all or "")
+	local low = string.lower(text)
+	if not low:find("gingerbread", 1, true) then
+		return false
+	end
+	local area, world = string.match(text, "[Hh]as%s+spawned%s+in%s+([^%(]+)%s+%(([^%)]+)%)")
+	if not world then
+		return false
+	end
+	area = tostring(area):gsub("^%s+", ""):gsub("%s+$", "")
+	world = tostring(world):gsub("^%s+", ""):gsub("%s+$", "")
+	world = world:gsub("%s+[Ww]orld%s*$", "")
+	local worlds = _L.Directory and _L.Directory.Worlds
+	if type(worlds) ~= "table" then
+		return false
+	end
+	if type(worlds[world]) ~= "table" then
+		for wn in pairs(worlds) do
+			if string.lower(tostring(wn)) == string.lower(world) then
+				world = wn
+				break
+			end
+		end
+	end
+	if type(worlds[world]) ~= "table" then
+		return false
+	end
+	GH.hintWorld = world
+	GH.hintArea = area ~= "" and area or nil
+	GH.hintAt = os.clock()
+	GH.hintArriveAt = nil
+	GH.hintCoinsAt = nil
+	GH.hintReturn = curWorld()
+	GH.chased = true
+	GH.msg("announcement: " .. tostring(GH.hintArea or "?") .. " / " .. tostring(world) .. " - heading there")
+	log("gingerbread announcement: " .. tostring(GH.hintArea or "?") .. " / " .. tostring(world))
+	return true
 end
 function GH.noteAnnouncement(...)
 	local args = table.pack(...)
@@ -9053,33 +8943,17 @@ function GH.noteAnnouncement(...)
 			end
 		end
 	end
-	local all = table.concat(text, " ")
-	local low = string.lower(all)
-	if not (low:find("ginger", 1, true) or (low:find("chest", 1, true) and low:find("christmas", 1, true))) then
-		return
-	end
 	if not GH.active() then
 		return
 	end
-	local worlds = _L.Directory and _L.Directory.Worlds
-	if type(worlds) == "table" then
-		for wn, wd in pairs(worlds) do
-			if type(wd) == "table" and wd.disabled ~= true and type(wn) == "string" then
-				if string.find(low, string.lower(wn), 1, true) then
-					GH.hintWorld = wn
-					GH.hintAt = os.clock()
-					GH.hintArriveAt = nil
-				end
-			end
-		end
-	end
+	GH.parseAnnouncement(table.concat(text, " "))
 end
 function GH.watch()
 	if GH.watched then
 		return
 	end
-	local names = { "Send Message", "Server Notification", "Notification", "Start Event Countdown", "Stop Event Countdown", "Update Event Countdown" }
 	local hooked = 0
+	local names = { "Send Message", "Server Notification", "Notification", "Announcement", "Chat Message", "Start Event Countdown", "Stop Event Countdown", "Update Event Countdown" }
 	for _, nm in ipairs(names) do
 		pcall(function()
 			local r = getRemote(nm, false)
@@ -9091,6 +8965,22 @@ function GH.watch()
 			end
 		end)
 	end
+	pcall(function()
+		lp.Chatted:Connect(function(msg)
+			pcall(GH.noteAnnouncement, msg)
+		end)
+		hooked += 1
+	end)
+	pcall(function()
+		local tcs = game:GetService("TextChatService")
+		local ch = tcs and tcs:FindFirstChild("TextChannels") and tcs.TextChannels:FindFirstChild("RBXGeneral")
+		if ch and ch.MessageReceived then
+			ch.MessageReceived:Connect(function(msg)
+				pcall(GH.noteAnnouncement, msg and msg.Text)
+			end)
+			hooked += 1
+		end
+	end)
 	if hooked > 0 then
 		GH.watched = true
 	end
@@ -9109,41 +8999,64 @@ function GH.step()
 		GH.folder = nil
 		GH.sentFor = nil
 		local now = os.clock()
-		if GH.hintWorld and now - (GH.hintAt or 0) < 25 then
+		if GH.chased and GH.hintWorld and now - (GH.hintAt or 0) < 30 then
 			if curWorld() ~= GH.hintWorld then
 				if not GH.hintReturn then
 					GH.hintReturn = curWorld()
 				end
-				GH.msg("announcement - checking " .. tostring(GH.hintWorld) .. "...")
+				GH.msg("announcement - switching to " .. tostring(GH.hintWorld) .. "...")
 				local ok, err = switchWorld(GH.hintWorld)
 				if ok then
 					GH.hintArriveAt = os.clock()
+					GH.hintCoinsAt = nil
 				else
 					GH.msg("could not go to " .. tostring(GH.hintWorld) .. ": " .. tostring(err))
-					GH.hintWorld = nil
-					GH.hintArriveAt = nil
-					GH.hintReturn = nil
-				end
-				return
-			elseif GH.hintArriveAt and now - GH.hintArriveAt > 4 then
-				local back = GH.hintReturn
-				local here = curWorld()
-				GH.hintWorld = nil
-				GH.hintArriveAt = nil
-				GH.hintReturn = nil
-				GH.msg("no chest in " .. tostring(here) .. (back and (" - going back to " .. tostring(back)) or ""))
-				if back and here ~= back then
-					switchWorld(back)
+					GH.clearHint(true)
 				end
 				return
 			end
+			-- wait for ALL coins to spawn before deciding the chest is not here
+			local f = coinsFolder()
+			local coinCount = 0
+			if f then
+				for _, c in ipairs(f:GetChildren()) do
+					if c:IsA("Folder") and (tonumber(c:GetAttribute("Health")) or 0) > 0 then
+						coinCount += 1
+					end
+				end
+			end
+			if coinCount == 0 then
+				GH.msg("waiting for coins to spawn in " .. tostring(GH.hintWorld) .. " (" .. tostring(GH.hintArea or "?") .. ")...")
+				if GH.hintArriveAt and now - GH.hintArriveAt > 15 then
+					GH.clearHint(true)
+				end
+				return
+			end
+			if not GH.hintCoinsAt then
+				GH.hintCoinsAt = now
+			end
+			if now - GH.hintCoinsAt < 1.5 then
+				GH.msg("coins spawning (" .. tostring(coinCount) .. ") - waiting for all coins...")
+				return
+			end
+			if GH.hintArea and GH.hintArea ~= "" then
+				local okTp = pcall(function()
+					return forceTeleport(GH.hintArea)
+				end)
+				if okTp then
+					GH.hintArea = nil
+				end
+			end
+			GH.msg("coins ready in " .. tostring(curWorld()) .. " - waiting for Gingerbread Chest...")
+			if GH.hintArriveAt and now - GH.hintArriveAt > 25 then
+				GH.clearHint(true)
+			end
+			return
 		end
 		GH.msg("watching for the Gingerbread Chest in " .. tostring(curWorld()) .. "...")
 		return
 	end
-	GH.hintWorld = nil
-	GH.hintArriveAt = nil
-	GH.hintReturn = nil
+	GH.clearHint(false)
 	local hrp = myHRP()
 	local ch = lp.Character
 	if not hrp or not ch then
@@ -9297,6 +9210,28 @@ toggle(eventPage, "Auto Christmas Quest", function(v)
 	CQ.msg("starting...")
 end)
 
+-- Event tab is an opt-in add-on: saved config must never auto-start it.
+local function resetEventStartup()
+	flags.eventAutoEgg = false
+	flags.eventHideEggAnim = false
+	CC.on = false
+	GH.on = false
+	CQ.on = false
+	GH.force = false
+	CC.force = false
+	GH.chased = false
+	GH.hintWorld = nil
+	eventLoopGen += 1
+	for flag, rec in pairs(uiWindow._components or {}) do
+		if type(flag) == "string" and flag:sub(1, 12) == "c_Event_tgl_" and type(rec) == "table" and rec.api and rec.api.Set then
+			rec.api.Set(false, true)
+		end
+	end
+	applyEggAnim()
+end
+resetEventStartup()
+task.delay(0.4, resetEventStartup)
+
 GH.watch()
 flags.candyCanes = true
 loop("candyCanes", 0.22, function()
@@ -9388,6 +9323,9 @@ local function startUpgradeWorker()
 	local myGen = upgradeLoopGen
 	task.spawn(function()
 		while flags.autoUpgrade and upgradeLoopGen == myGen do
+			if eventBusy() then
+				task.wait(0.25)
+			else
 			local sv = getSave()
 			local targets = (S.upgradeTarget == "All") and upgradeList() or { S.upgradeTarget }
 			local tried = false
@@ -9411,6 +9349,7 @@ local function startUpgradeWorker()
 						end
 					end
 				end
+			end
 			end
 			task.wait(tried and 0.8 or 3)
 		end
