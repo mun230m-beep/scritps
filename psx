@@ -4,7 +4,7 @@
 --   * Bootstrap: live-library scoring + hash remote lookup with upvalue fallback
 --   * World loader: game loader, natural world switching
 --   * Pet engine: save-based uid tracking + poll ticker
---   * All tabs + universal Anti AFK in Settings + PS99 Anti Idle in Misc
+--   * All tabs + universal Anti AFK in Settings
 -- Run in executor. Logs start with [MineLite2].
 -- =========================================================================
 
@@ -4713,24 +4713,23 @@ S.openEggOnce = function(eggIdOverride)
 	return false, tostring(msg or res or "failed")
 end
 
-local function refreshEggDropdown(keepEgg)
+local function refreshEggDropdown(keepEgg, useSaved)
 	local opts = eggListFor(S.eggWorld == "All" and "Spawn" or S.eggWorld)
-	if #opts == 0 then
-		S.eggName = nil
+	local saved = eggDD and uiWindow._flags[eggDD.flag]
+	local desired = keepEgg and S.eggName or (useSaved and saved or nil)
+	if desired and desired ~= "(empty)" and table.find(opts, desired) then
+		S.eggName = desired
 		if eggDD then
-			eggDD.set("(empty)")
+			eggDD.set(desired, true)
 		end
 		return
 	end
-	if keepEgg and S.eggName and table.find(opts, S.eggName) then
-		if eggDD then
-			eggDD.set(S.eggName)
-		end
+	if useSaved and saved and saved ~= "(empty)" and eggDD then
 		return
 	end
-	S.eggName = opts[1]
+	S.eggName = nil
 	if eggDD then
-		eggDD.set(S.eggName)
+		eggDD.set("(empty)", true)
 	end
 end
 
@@ -4770,15 +4769,24 @@ end, function(w)
 	end
 end, S.eggWorld or "(empty)", "c_Eggs_dd_Select_World_auto_follows_you")
 
-refreshEggDropdown(false)
-
 eggDD = dropdown(eggsPage, "Select Egg", function()
-	return eggListFor(S.eggWorld == "All" and "Spawn" or S.eggWorld)
+	local opts = eggListFor(S.eggWorld == "All" and "Spawn" or S.eggWorld)
+	local out = { "(empty)" }
+	for i = 1, #opts do
+		out[#out + 1] = opts[i]
+	end
+	return out
 end, function(name)
-	S.eggName = name
+	S.eggName = (name ~= "(empty)") and name or nil
 	S.eggPickSource = "eggs"
-	setEggsStatus("selected: " .. tostring(name) .. " (" .. tostring(S.eggWorld) .. ")")
-end, S.eggName or "(empty)")
+	setEggsStatus("selected: " .. tostring(S.eggName or "(empty)") .. " (" .. tostring(S.eggWorld) .. ")")
+end, "(empty)")
+task.delay(0.8, function()
+	local saved = uiWindow._flags[eggDD.flag]
+	if type(saved) == "string" and saved ~= "(empty)" and eggDD.get() ~= saved then
+		refreshEggDropdown(false, true)
+	end
+end)
 
 local eggLoopGen = 0
 onShutdown(function()
@@ -4831,7 +4839,7 @@ toggle(eggsPage, "Auto Hatch", function(v)
 		end)
 		return
 	end
-	local nm = S.eggName or S.eventEggName
+	local nm = S.eggName or "(empty)"
 	setEggsStatus("auto hatch: ON (" .. tostring(nm) .. ")")
 	startEggWorker()
 end)
@@ -4942,20 +4950,23 @@ local function eventEggList(worldName)
 	return out
 end
 
-local function refreshEventEggDropdown()
+local function refreshEventEggDropdown(useSaved)
 	local opts = eventEggList(S.eventWorld)
-	if #opts == 0 then
-		S.eventEggName = nil
+	local saved = eventEggDD and uiWindow._flags[eventEggDD.flag]
+	local desired = useSaved and saved or S.eventEggName
+	if desired and desired ~= "(empty)" and table.find(opts, desired) then
+		S.eventEggName = desired
 		if eventEggDD then
-			eventEggDD.set("(empty)")
+			eventEggDD.set(desired, true)
 		end
 		return
 	end
-	if not (S.eventEggName and table.find(opts, S.eventEggName)) then
-		S.eventEggName = table.find(opts, "Egg of Many Gifts") and "Egg of Many Gifts" or opts[1]
+	if useSaved and saved and saved ~= "(empty)" and eventEggDD then
+		return
 	end
+	S.eventEggName = nil
 	if eventEggDD then
-		eventEggDD.set(S.eventEggName)
+		eventEggDD.set("(empty)", true)
 	end
 end
 
@@ -4963,26 +4974,33 @@ header(eventPage, "Current Event")
 
 local cwEvent = curWorld()
 local eventWorlds = eventWorldList()
-S.eventWorld = (cwEvent and table.find(eventWorlds, cwEvent)) and cwEvent or (eventWorlds[1] or nil)
+S.eventWorld = (cwEvent and table.find(eventWorlds, cwEvent)) and cwEvent or nil
 S.eventAutoWorld = cwEvent
 
 eventWorldDD = dropdown(eventPage, "Select Event", function()
-	return eventWorldList()
+	local out = { "(empty)" }
+	for _, w in ipairs(eventWorldList()) do
+		out[#out + 1] = w
+	end
+	return out
 end, function(w)
-	S.eventWorld = w
+	S.eventWorld = (w ~= "(empty)") and w or nil
 	S.eventManualWorld = true
-	refreshEventEggDropdown()
-	setEventStatus("event: " .. tostring(w))
-end, S.eventWorld or "(none)")
-
-refreshEventEggDropdown()
+	refreshEventEggDropdown(false)
+	setEventStatus("event: " .. tostring(S.eventWorld or "(empty)"))
+end, "(empty)")
 
 eventEggDD = dropdown(eventPage, "Select Event Egg", function()
-	return eventEggList(S.eventWorld)
+	local out = { "(empty)" }
+	for _, e in ipairs(eventEggList(S.eventWorld)) do
+		out[#out + 1] = e
+	end
+	return out
 end, function(name)
-	S.eventEggName = name
-	setEventStatus("selected: " .. tostring(name))
-end, S.eventEggName or "(empty)")
+	S.eventEggName = (name ~= "(empty)") and name or nil
+	setEventStatus("selected: " .. tostring(S.eventEggName or "(empty)"))
+end, "(empty)")
+refreshEventEggDropdown(true)
 
 local eventLoopGen = 0
 onShutdown(function()
@@ -7037,101 +7055,6 @@ button(miscPage, "Rejoin Now (same server)", function()
 	ARJ.now("manual")
 end)
 
--- ===== PS99 Anti Idle (Misc tab ONLY; universal Anti AFK is in UILibrary Settings) =====
--- Holds the game's "Idle Tracking" local script idle counter at 0 so the server
--- does not move the player after ~20 minutes without input. PS99-specific.
-local IDLE = { on = false, targets = nil, lastScan = 0, lbl = nil, found = 0 }
-IDLE.msg = function(t)
-	if IDLE.lbl then
-		IDLE.lbl.Text = "anti idle: " .. tostring(t)
-	end
-end
-local function idleScan()
-	IDLE.targets = nil
-	if type(getgc) ~= "function" or type(getupvalues) ~= "function" or type(debug) ~= "table" or type(debug.setupvalue) ~= "function" then
-		return 0
-	end
-	local ok, list = pcall(getgc)
-	if not ok or type(list) ~= "table" then
-		return 0
-	end
-	local targets = {}
-	for i = 1, #list do
-		local o = list[i]
-		if type(o) == "function" then
-			local oki, info = pcall(debug.info, o, "s")
-			if oki and type(info) == "string" and string.find(info, "Idle Tracking", 1, true) then
-				local oku, ups = pcall(getupvalues, o)
-				if oku and type(ups) == "table" then
-					local numIdx, hasTable = {}, false
-					for j = 1, #ups do
-						if type(ups[j]) == "number" then
-							table.insert(numIdx, j)
-						elseif type(ups[j]) == "table" then
-							hasTable = true
-						end
-					end
-					if hasTable and #numIdx >= 2 then
-						table.insert(targets, { fn = o, counter = numIdx[1], threshold = numIdx[2] })
-					end
-				end
-			end
-		end
-	end
-	IDLE.targets = targets
-	return #targets
-end
-local function idleApply()
-	if not IDLE.targets then
-		return 0
-	end
-	local n = 0
-	for i = 1, #IDLE.targets do
-		local t = IDLE.targets[i]
-		if pcall(debug.setupvalue, t.fn, t.counter, 0) then
-			n += 1
-		end
-		if pcall(debug.setupvalue, t.fn, t.threshold, 99999999) then
-			n += 1
-		end
-	end
-	return n
-end
-header(miscPage, "Anti Idle (PS99)")
-IDLE.lbl = mk("TextLabel", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Text = "anti idle: off", Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = SUB, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true, LayoutOrder = newOrder() }, miscPage._page)
-toggle(miscPage, "Anti Idle (PS99)", function(v)
-	IDLE.on = v
-	flags.antiIdle = v
-	IDLE.lastScan = 0
-	IDLE.targets = nil
-	if v then
-		IDLE.msg("scanning...")
-		IDLE.found = idleScan()
-		IDLE.lastScan = os.clock()
-		idleApply()
-	else
-		IDLE.msg("off")
-	end
-end)
-loop("antiIdle", 0.5, function()
-	if not IDLE.on then
-		return
-	end
-	local now = os.clock()
-	if (not IDLE.targets) or #IDLE.targets == 0 then
-		if now - IDLE.lastScan > 10 then
-			IDLE.lastScan = now
-			IDLE.found = idleScan()
-		end
-	end
-	if not IDLE.targets or #IDLE.targets == 0 then
-		IDLE.msg("Idle Tracking not found yet (waiting...)")
-		return
-	end
-	local n = idleApply()
-	IDLE.msg(n > 0 and "ON - idle timer held at 0" or "ON - failed to write timer")
-end)
-
 -- ===== draggable floating button (mobile + PC) =====
 local openGui = mk("ScreenGui", { Name = "OwnerCheatMineOpenGui", ResetOnSpawn = false, DisplayOrder = 61, IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, pg)
 local openBtn = mk("TextButton", { Name = "MURSHDOpen", Size = UDim2.fromOffset(88, 34), Position = UDim2.new(1, -100, 0.5, 25), BackgroundColor3 = PANEL, Text = "MURSHD", Font = FONT_BOLD, TextSize = 12, TextColor3 = TXT, AutoButtonColor = false }, openGui)
@@ -7229,7 +7152,6 @@ local function shutdown()
 		if GH then GH.on = false end
 		if CQ then CQ.on = false end
 		AI.on = false
-		IDLE.on = false
 		ARJ.on = false
 		if ARJ.overlayConn then
 			ARJ.overlayConn:Disconnect()
